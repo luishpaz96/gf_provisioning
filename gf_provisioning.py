@@ -1547,6 +1547,13 @@ def reinstall_goss():
 # remote DVC y tarda mucho; si el repo ya esta completo en este rack, Ansible
 # se lo salta. get_dvc() copia el repo de un rack vecino que ya lo tenga
 # completo: primero IP-1, luego IP-2, ... hasta DVC_SOURCE_MAX_HOSTS racks.
+#
+# Validacion: en el rack ORIGEN se usa 'dvc status' (alli DVC esta instalado).
+# En ESTE rack DVC todavia no existe antes del mirror (lo instala el playbook),
+# asi que la copia se valida comparando numero de archivos y bytes contra el
+# origen. Si ademas DVC ya esta instalado aqui, se corre 'dvc status' solo
+# como aviso. Nada de esto aborta el script: si la copia no cuadra se borra y
+# el mirror hace el 'dvc pull' normal.
 DVC_REPO_NAME = "ghostfish-dvc"
 DVC_SOURCE_MAX_HOSTS = 10
 DVC_SOURCE_MIN_OCTET = 100          # rack 1 = .100 (ver set_ID)
@@ -1628,39 +1635,102 @@ def _dvc_repo_check_cmd(repo):
             f"cd {repo} && python3 -m dvc status -q")
 
 
-def _local_dvc_complete(dest, sudo_user):
-    cmd = _as_user_prefix(sudo_user) + "bash -c " + shlex.quote(_dvc_repo_check_cmd(dest))
-    res = subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         timeout=DVC_STATUS_TIMEOUT)
+def _dvc_tree_stats_cmd(repo):
+    """Imprime 'N_ARCHIVOS BYTES' del repo, sin .dvc/tmp (locks y base de
+    estado de DVC, que cambian solos). -L sigue symlinks igual que 'scp -r',
+    para que origen y copia se cuenten igual."""
+    return (f"find -L {repo} -path {repo}/.dvc/tmp -prune -o -type f -printf '%s\\n' "
+            f"| awk '{{n++; s+=$1}} END {{printf \"%d %d\\n\", n, s}}'")
+
+
+def _parse_tree_stats(text):
+    for line in reversed(text.strip().splitlines()):
+        parts = line.split()
+        if len(parts) == 2 and all(p.isdigit() for p in parts):
+            return int(parts[0]), int(parts[1])
+    return None
+
+
+def _local_tree_stats(repo):
+    res = subprocess.run(["bash", "-c", _dvc_tree_stats_cmd(repo)], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True)
+    return _parse_tree_stats(res.stdout)
+
+
+def _local_dvc_installed():
+    res = subprocess.run(["python3", "-c", "import dvc"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return res.returncode == 0
+
+
+def _local_dvc_status_warn(dest, sudo_user):
+    """Si DVC ya esta instalado en este rack, corre 'dvc status' y muestra la
+    salida. Solo informativo: no decide nada."""
+    if not _local_dvc_installed():
+        print("[=] DVC aun no esta instalado en este rack (lo instala el mirror); "
+              "se omite 'dvc status' local.")
+        return
+    cmd = _as_user_prefix(sudo_user) + "bash -c " + shlex.quote(f"cd {dest} && python3 -m dvc status")
+    try:
+        res = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, timeout=DVC_STATUS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print("[!] 'dvc status' local tardo demasiado; se omite.")
+        return
+    tail = "\n".join(res.stdout.strip().splitlines()[-20:])
+    if res.returncode == 0 and "up to date" in res.stdout:
+        print("[✓] 'dvc status' local: todo al dia.")
+    else:
+        print(f"[!] 'dvc status' local (rc={res.returncode}) reporta diferencias (solo aviso):\n{tail}")
 
 
 def _remote_dvc_info(host, sudo_user):
     """Valida en 'host' que ~/ghostfish-dvc exista y este completo.
-    Devuelve (ok, tamano_bytes, version, motivo)."""
+    Devuelve (ok, (n_archivos, bytes), version, motivo)."""
     repo = f"/home/{sudo_user}/{DVC_REPO_NAME}"
     rc, _ = _dvc_ssh(host, f"test -d {repo}", timeout=60)
     if rc != 0:
-        return False, 0, None, f"no existe {repo} (o fallo ssh, rc={rc})"
+        return False, None, None, f"no existe {repo} (o fallo ssh, rc={rc})"
     print(f"[*] {host}: validando que {DVC_REPO_NAME} este completo (dvc status)...")
     rc, _ = _dvc_ssh(host, _dvc_repo_check_cmd(repo), timeout=DVC_STATUS_TIMEOUT)
     if rc != 0:
-        return False, 0, None, f"'dvc status' reporta cambios o faltantes (rc={rc})"
-    rc, out = _dvc_ssh(host, f"du -sb {repo} | cut -f1; "
-                             f"git -C {repo} describe --tags --always 2>/dev/null || echo desconocida",
-                       timeout=900)
+        return False, None, None, f"'dvc status' reporta cambios o faltantes (rc={rc})"
+    rc, out = _dvc_ssh(host, _dvc_tree_stats_cmd(repo), timeout=900)
+    stats = _parse_tree_stats(out)
+    if not stats or stats[0] == 0:
+        return False, None, None, "no se pudo contar archivos/bytes"
+    rc, out = _dvc_ssh(host, f"git -C {repo} describe --tags --always 2>/dev/null || echo desconocida",
+                       timeout=60)
     lines = [l.strip() for l in out.splitlines() if l.strip()]
-    size = next((int(l) for l in lines if l.isdigit()), 0)
     version = lines[-1] if lines else "desconocida"
-    return True, size, version, None
+    return True, stats, version, None
+
+
+def _fmt_stats(stats):
+    return f"{stats[0]} archivos, {stats[1] / 1024**3:.1f} GB"
+
+
+def _finish_dvc_copy(dest, sudo_user):
+    """Ownership, locks viejos del rack origen y permisos del cache (la tarea de
+    Ansible que hace este chmod solo corre si corre el dvc pull, que se salta)."""
+    run_command(f"sudo chown -R {sudo_user}:{sudo_user} {dest}", check=False)
+    for lock in ("tmp/lock", "tmp/rwlock", "cache/lock", "cache/rwlock"):
+        lock_path = os.path.join(dest, ".dvc", lock)
+        if os.path.exists(lock_path):
+            os.remove(lock_path)
+    cache = os.path.join(dest, ".dvc", "cache")
+    run_command(f"sudo chmod -R 2777 {cache}", check=False)
+    run_command(f"sudo setfacl -R -d -m g::rwx,o::rwx {cache} 2>/dev/null || true", check=False)
+    run_command(f"sudo setfacl -R -m g::rwx,o::rwx {cache} 2>/dev/null || true", check=False)
 
 
 def get_dvc():
     """Antes de run_final_abmx_config(): copia ~/ghostfish-dvc por scp desde
     el rack anterior (IP-1, luego IP-2, ...). Por cada candidato: valida ping,
-    que exista la carpeta y que este completa ('dvc status'); si pasa, la
-    descarga. Asi el 'dvc pull' del mirror se salta porque el repo ya existe.
-    Si ningun rack sirve, no falla: el mirror hara el dvc pull normal."""
+    que exista la carpeta y que este completa ('dvc status' en el origen); si
+    pasa, la descarga y compara archivos/bytes contra el origen. Asi el
+    'dvc pull' del mirror se salta porque el repo ya existe. Nunca aborta: si
+    ningun rack sirve, el mirror hace el dvc pull normal."""
     if is_step_completed("get_dvc"):
         print("[=] Paso 'get_dvc' ya fue ejecutado previamente. Omitiendo...")
         return
@@ -1672,15 +1742,6 @@ def get_dvc():
     tmp_dir = os.path.join(user_home, f".{DVC_REPO_NAME}.download")
     downloaded = os.path.join(tmp_dir, DVC_REPO_NAME)
 
-    if os.path.isdir(dest):
-        print(f"[*] {dest} ya existe. Validando si esta completo...")
-        if _local_dvc_complete(dest, sudo_user):
-            print(f"[✓] {dest} ya esta completo. No hace falta copiarlo.")
-            mark_step_completed("get_dvc", {"dvc_source_host": "local"})
-            return
-        print(f"[!] {dest} esta incompleto. Se borra para reemplazarlo "
-              f"(si se deja, Ansible se salta el dvc pull y quedaria incompleto).")
-
     source = version = None
     errors = []
     hosts = _dvc_source_hosts()
@@ -1691,30 +1752,44 @@ def get_dvc():
             print(f"[!] {host} no responde a ping. Probando el siguiente rack...")
             continue
         try:
-            ok, size, version, reason = _remote_dvc_info(host, sudo_user)
+            ok, src_stats, version, reason = _remote_dvc_info(host, sudo_user)
         except RuntimeError as e:
             ok, reason = False, str(e)
         if not ok:
             errors.append(f"{host}: {reason}")
             print(f"[!] {host}: {reason}. Probando el siguiente rack...")
             continue
+        print(f"[*] {host} tiene {DVC_REPO_NAME} completo ({_fmt_stats(src_stats)}, version {version}).")
+
+        # Si ya hay una copia aqui (p.ej. de una corrida anterior que se corto
+        # en la validacion), compararla con el origen antes de volver a bajar.
+        if os.path.isdir(dest):
+            local_stats = _local_tree_stats(dest)
+            if local_stats == src_stats:
+                print(f"[✓] {dest} ya existe y coincide con {host} ({_fmt_stats(local_stats)}). "
+                      f"No hace falta copiarlo de nuevo.")
+                source = host
+                break
+            print(f"[!] {dest} ya existe pero no coincide con {host} "
+                  f"(local: {_fmt_stats(local_stats) if local_stats else 'sin datos'}). Se reemplaza.")
+            shutil.rmtree(dest, ignore_errors=True)
 
         free = shutil.disk_usage(user_home).free
-        needed = size + DVC_FREE_SPACE_MARGIN
-        if size and free < needed:
+        needed = src_stats[1] + DVC_FREE_SPACE_MARGIN
+        if free < needed:
             errors.append(f"{host}: espacio insuficiente ({free / 1024**3:.0f} GB libres, "
                           f"se necesitan {needed / 1024**3:.0f} GB)")
-            print(f"[!] Espacio insuficiente en {user_home} para copiar {size / 1024**3:.0f} GB.")
+            print(f"[!] Espacio insuficiente en {user_home} para copiar {src_stats[1] / 1024**3:.0f} GB.")
             break
 
-        print(f"[*] {host} tiene {DVC_REPO_NAME} completo ({size / 1024**3:.0f} GB, version {version}). "
-              f"Descargando por scp (puede tardar ~30 min a 1 Gb/s)...")
+        print(f"[*] Descargando por scp desde {host} (puede tardar ~30 min a 1 Gb/s)...")
         shutil.rmtree(tmp_dir, ignore_errors=True)
         os.makedirs(tmp_dir)
         t0 = time.time()
         try:
+            # -p conserva fechas y permisos (DVC/git no tienen que rehashear todo).
             rc, _ = _pexpect_with_password(
-                f"scp -r {DVC_SSH_OPTS} {sudo_user}@{host}:{DVC_REPO_NAME} {tmp_dir}",
+                f"scp -rp {DVC_SSH_OPTS} {sudo_user}@{host}:{DVC_REPO_NAME} {tmp_dir}",
                 DVC_COPY_TIMEOUT)
         except RuntimeError as e:
             rc = str(e)
@@ -1723,45 +1798,35 @@ def get_dvc():
             print(f"[!] Fallo la copia desde {host} ({rc}). Probando el siguiente rack...")
             shutil.rmtree(tmp_dir, ignore_errors=True)
             continue
-        print(f"[*] Copia terminada en {(time.time() - t0) / 60:.1f} min.")
+        print(f"[*] Copia terminada en {(time.time() - t0) / 60:.1f} min. Comparando con el origen...")
+
+        local_stats = _local_tree_stats(downloaded)
+        if local_stats != src_stats:
+            errors.append(f"{host}: la copia no coincide (origen {_fmt_stats(src_stats)}, "
+                          f"copia {_fmt_stats(local_stats) if local_stats else 'sin datos'})")
+            print(f"[!] La copia desde {host} no coincide con el origen. Se borra y se prueba el siguiente rack...")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            continue
+
+        os.rename(downloaded, dest)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        print(f"[✓] La copia coincide con el origen ({_fmt_stats(local_stats)}).")
         source = host
         break
 
     if not source:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        print(f"[!] No se pudo copiar {DVC_REPO_NAME} de ningun rack ({hosts[0]} a {hosts[-1]}):\n  "
-              + "\n  ".join(errors))
+        print(f"[!] No se pudo copiar {DVC_REPO_NAME} de ningun rack ({hosts[0] if hosts else '-'} "
+              f"a {hosts[-1] if hosts else '-'}):\n  " + "\n  ".join(errors))
         print("[!] Se continua sin copia: el playbook del mirror hara el 'dvc pull' normal (lento).")
+        # Un repo a medias haria que Ansible se salte el pull: mejor que no exista.
         if os.path.isdir(dest):
             shutil.rmtree(dest, ignore_errors=True)
         mark_step_completed("get_dvc", {"dvc_source_host": None})
         return
 
-    if os.path.isdir(dest):
-        shutil.rmtree(dest, ignore_errors=True)
-    os.rename(downloaded, dest)
-    shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    # Ownership, locks viejos del rack origen y permisos del cache (la tarea de
-    # Ansible que hace este chmod solo corre si corre el dvc pull, que ahora se salta).
-    run_command(f"sudo chown -R {sudo_user}:{sudo_user} {dest}")
-    for lock in ("tmp/lock", "tmp/rwlock", "cache/lock", "cache/rwlock"):
-        lock_path = os.path.join(dest, ".dvc", lock)
-        if os.path.exists(lock_path):
-            os.remove(lock_path)
-    cache = os.path.join(dest, ".dvc", "cache")
-    run_command(f"sudo chmod -R 2777 {cache}")
-    run_command(f"sudo setfacl -R -d -m g::rwx,o::rwx {cache} 2>/dev/null || true", check=False)
-    run_command(f"sudo setfacl -R -m g::rwx,o::rwx {cache} 2>/dev/null || true", check=False)
-
-    print("[*] Validando la copia local (dvc status)...")
-    if not _local_dvc_complete(dest, sudo_user):
-        print_ascii_fail(f"La copia de {DVC_REPO_NAME} desde {source} quedo incompleta.")
-        raise RuntimeError(
-            f"{dest} copiado desde {source} no pasa 'dvc status'. Borralo y vuelve a correr el "
-            f"script, o borra la bandera 'get_dvc' para que el mirror haga el dvc pull."
-        )
-
+    _finish_dvc_copy(dest, sudo_user)
+    _local_dvc_status_warn(dest, sudo_user)
     print(f"[✓] {dest} listo (copiado desde {source}, version {version}).")
     mark_step_completed("get_dvc", {"dvc_source_host": source, "dvc_version": version})
 
