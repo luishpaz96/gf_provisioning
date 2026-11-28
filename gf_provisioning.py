@@ -13,6 +13,7 @@ import uuid
 import getpass
 import threading
 import collections
+import shlex
 
 # ==============================================================================
 # CONFIGURACIÓN DE LOGGING Y TIEMPO TRASCURRIDO
@@ -1537,6 +1538,233 @@ def reinstall_goss():
 
     print("[✓] Goss reinstalado exitosamente.")
     mark_step_completed("reinstall_goss")
+
+# ==============================================================================
+# GHOSTFISH-DVC DESDE OTRO RACK (antes de run_final_abmx_config)
+# ==============================================================================
+# El playbook del mirror (dvc-clone-repo.yaml) solo corre 'dvc pull -f' si
+# ~/ghostfish-dvc NO existe (o con force_install). Ese pull baja ~95 GB del
+# remote DVC y tarda mucho; si el repo ya esta completo en este rack, Ansible
+# se lo salta. get_dvc() copia el repo de un rack vecino que ya lo tenga
+# completo: primero IP-1, luego IP-2, ... hasta DVC_SOURCE_MAX_HOSTS racks.
+DVC_REPO_NAME = "ghostfish-dvc"
+DVC_SOURCE_MAX_HOSTS = 10
+DVC_SOURCE_MIN_OCTET = 100          # rack 1 = .100 (ver set_ID)
+DVC_SSH_OPTS = "-o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=6"
+DVC_STATUS_TIMEOUT = 1800           # 'dvc status' puede tardar si recalcula hashes
+DVC_COPY_TIMEOUT = 4 * 3600         # ~185 GB a 1 Gb/s son ~30 min; margen amplio
+DVC_FREE_SPACE_MARGIN = 10 * 1024 ** 3
+
+
+def _dvc_source_hosts():
+    """IPs a probar en orden descendente: IP de este rack -1, -2, ...
+    sin bajar de DVC_SOURCE_MIN_OCTET."""
+    state = load_state()
+    own_ip = state.get("config", {}).get("ip_address")
+    if not own_ip:
+        raise RuntimeError("No se encontro la IP en la configuracion. Asegurate de correr 'set_ID' primero.")
+    prefix, own_last = own_ip.rsplit(".", 1)
+    hosts = []
+    for last in range(int(own_last) - 1, DVC_SOURCE_MIN_OCTET - 1, -1):
+        hosts.append(f"{prefix}.{last}")
+        if len(hosts) == DVC_SOURCE_MAX_HOSTS:
+            break
+    return hosts
+
+
+def _ping_ok(ip, count=2, wait=2):
+    res = subprocess.run(["ping", "-c", str(count), "-W", str(wait), ip],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res.returncode == 0
+
+
+def _pexpect_with_password(cmd, timeout, show_output=True):
+    """Corre 'cmd' (ssh/scp) contestando la huella SSH y el password
+    (SUDO_PASSWORD, misma convencion que _scp_download_once). Devuelve
+    (exit_code, salida). 'timeout' es el tiempo TOTAL maximo del comando."""
+    child = _spawn_bash(cmd, encoding="utf-8", timeout=None)
+    if show_output:
+        child.logfile_read = sys.stdout
+    output = []
+    deadline = time.time() + timeout
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            child.close(force=True)
+            raise RuntimeError(f"Timeout ({timeout}s) en: {cmd}")
+        idx = child.expect([
+            r"Are you sure you want to continue connecting",
+            r"[pP]assword:",
+            pexpect.EOF,
+            pexpect.TIMEOUT,
+        ], timeout=min(remaining, 60))
+        output.append(child.before or "")
+        if idx == 0:
+            child.sendline("yes")
+        elif idx == 1:
+            child.sendline(SUDO_PASSWORD)
+        elif idx == 2:
+            break
+        # idx == 3: solo vuelve a revisar el deadline (scp largo sin prompts)
+    child.close()
+    return child.exitstatus, "".join(output)
+
+
+def _dvc_ssh(host, remote_cmd, timeout=120):
+    sudo_user = os.environ.get('SUDO_USER', 'testusr')
+    cmd = f"ssh {DVC_SSH_OPTS} {sudo_user}@{host} {shlex.quote(remote_cmd)}"
+    return _pexpect_with_password(cmd, timeout, show_output=False)
+
+
+def _as_user_prefix(sudo_user):
+    return f"sudo -u {sudo_user} " if _is_root() else ""
+
+
+def _dvc_repo_check_cmd(repo):
+    """Comando de shell que sale 0 solo si el repo DVC esta completo: tiene
+    .git y .dvc/cache, y 'dvc status -q' dice que los datos del workspace
+    coinciden con los .dvc (exit 0 = todo al dia)."""
+    return (f"test -d {repo}/.git && test -d {repo}/.dvc/cache && "
+            f"cd {repo} && python3 -m dvc status -q")
+
+
+def _local_dvc_complete(dest, sudo_user):
+    cmd = _as_user_prefix(sudo_user) + "bash -c " + shlex.quote(_dvc_repo_check_cmd(dest))
+    res = subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         timeout=DVC_STATUS_TIMEOUT)
+    return res.returncode == 0
+
+
+def _remote_dvc_info(host, sudo_user):
+    """Valida en 'host' que ~/ghostfish-dvc exista y este completo.
+    Devuelve (ok, tamano_bytes, version, motivo)."""
+    repo = f"/home/{sudo_user}/{DVC_REPO_NAME}"
+    rc, _ = _dvc_ssh(host, f"test -d {repo}", timeout=60)
+    if rc != 0:
+        return False, 0, None, f"no existe {repo} (o fallo ssh, rc={rc})"
+    print(f"[*] {host}: validando que {DVC_REPO_NAME} este completo (dvc status)...")
+    rc, _ = _dvc_ssh(host, _dvc_repo_check_cmd(repo), timeout=DVC_STATUS_TIMEOUT)
+    if rc != 0:
+        return False, 0, None, f"'dvc status' reporta cambios o faltantes (rc={rc})"
+    rc, out = _dvc_ssh(host, f"du -sb {repo} | cut -f1; "
+                             f"git -C {repo} describe --tags --always 2>/dev/null || echo desconocida",
+                       timeout=900)
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    size = next((int(l) for l in lines if l.isdigit()), 0)
+    version = lines[-1] if lines else "desconocida"
+    return True, size, version, None
+
+
+def get_dvc():
+    """Antes de run_final_abmx_config(): copia ~/ghostfish-dvc por scp desde
+    el rack anterior (IP-1, luego IP-2, ...). Por cada candidato: valida ping,
+    que exista la carpeta y que este completa ('dvc status'); si pasa, la
+    descarga. Asi el 'dvc pull' del mirror se salta porque el repo ya existe.
+    Si ningun rack sirve, no falla: el mirror hara el dvc pull normal."""
+    if is_step_completed("get_dvc"):
+        print("[=] Paso 'get_dvc' ya fue ejecutado previamente. Omitiendo...")
+        return
+
+    print(f"--- PASO: Descarga de {DVC_REPO_NAME} desde otro rack ---")
+    sudo_user = os.environ.get('SUDO_USER', 'testusr')
+    user_home = f"/home/{sudo_user}"
+    dest = os.path.join(user_home, DVC_REPO_NAME)
+    tmp_dir = os.path.join(user_home, f".{DVC_REPO_NAME}.download")
+    downloaded = os.path.join(tmp_dir, DVC_REPO_NAME)
+
+    if os.path.isdir(dest):
+        print(f"[*] {dest} ya existe. Validando si esta completo...")
+        if _local_dvc_complete(dest, sudo_user):
+            print(f"[✓] {dest} ya esta completo. No hace falta copiarlo.")
+            mark_step_completed("get_dvc", {"dvc_source_host": "local"})
+            return
+        print(f"[!] {dest} esta incompleto. Se borra para reemplazarlo "
+              f"(si se deja, Ansible se salta el dvc pull y quedaria incompleto).")
+
+    source = version = None
+    errors = []
+    hosts = _dvc_source_hosts()
+    for host in hosts:
+        print(f"[*] Probando {host}...")
+        if not _ping_ok(host):
+            errors.append(f"{host}: sin respuesta a ping")
+            print(f"[!] {host} no responde a ping. Probando el siguiente rack...")
+            continue
+        try:
+            ok, size, version, reason = _remote_dvc_info(host, sudo_user)
+        except RuntimeError as e:
+            ok, reason = False, str(e)
+        if not ok:
+            errors.append(f"{host}: {reason}")
+            print(f"[!] {host}: {reason}. Probando el siguiente rack...")
+            continue
+
+        free = shutil.disk_usage(user_home).free
+        needed = size + DVC_FREE_SPACE_MARGIN
+        if size and free < needed:
+            errors.append(f"{host}: espacio insuficiente ({free / 1024**3:.0f} GB libres, "
+                          f"se necesitan {needed / 1024**3:.0f} GB)")
+            print(f"[!] Espacio insuficiente en {user_home} para copiar {size / 1024**3:.0f} GB.")
+            break
+
+        print(f"[*] {host} tiene {DVC_REPO_NAME} completo ({size / 1024**3:.0f} GB, version {version}). "
+              f"Descargando por scp (puede tardar ~30 min a 1 Gb/s)...")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        os.makedirs(tmp_dir)
+        t0 = time.time()
+        try:
+            rc, _ = _pexpect_with_password(
+                f"scp -r {DVC_SSH_OPTS} {sudo_user}@{host}:{DVC_REPO_NAME} {tmp_dir}",
+                DVC_COPY_TIMEOUT)
+        except RuntimeError as e:
+            rc = str(e)
+        if rc != 0 or not os.path.isdir(downloaded):
+            errors.append(f"{host}: fallo el scp ({rc})")
+            print(f"[!] Fallo la copia desde {host} ({rc}). Probando el siguiente rack...")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            continue
+        print(f"[*] Copia terminada en {(time.time() - t0) / 60:.1f} min.")
+        source = host
+        break
+
+    if not source:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        print(f"[!] No se pudo copiar {DVC_REPO_NAME} de ningun rack ({hosts[0]} a {hosts[-1]}):\n  "
+              + "\n  ".join(errors))
+        print("[!] Se continua sin copia: el playbook del mirror hara el 'dvc pull' normal (lento).")
+        if os.path.isdir(dest):
+            shutil.rmtree(dest, ignore_errors=True)
+        mark_step_completed("get_dvc", {"dvc_source_host": None})
+        return
+
+    if os.path.isdir(dest):
+        shutil.rmtree(dest, ignore_errors=True)
+    os.rename(downloaded, dest)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # Ownership, locks viejos del rack origen y permisos del cache (la tarea de
+    # Ansible que hace este chmod solo corre si corre el dvc pull, que ahora se salta).
+    run_command(f"sudo chown -R {sudo_user}:{sudo_user} {dest}")
+    for lock in ("tmp/lock", "tmp/rwlock", "cache/lock", "cache/rwlock"):
+        lock_path = os.path.join(dest, ".dvc", lock)
+        if os.path.exists(lock_path):
+            os.remove(lock_path)
+    cache = os.path.join(dest, ".dvc", "cache")
+    run_command(f"sudo chmod -R 2777 {cache}")
+    run_command(f"sudo setfacl -R -d -m g::rwx,o::rwx {cache} 2>/dev/null || true", check=False)
+    run_command(f"sudo setfacl -R -m g::rwx,o::rwx {cache} 2>/dev/null || true", check=False)
+
+    print("[*] Validando la copia local (dvc status)...")
+    if not _local_dvc_complete(dest, sudo_user):
+        print_ascii_fail(f"La copia de {DVC_REPO_NAME} desde {source} quedo incompleta.")
+        raise RuntimeError(
+            f"{dest} copiado desde {source} no pasa 'dvc status'. Borralo y vuelve a correr el "
+            f"script, o borra la bandera 'get_dvc' para que el mirror haga el dvc pull."
+        )
+
+    print(f"[✓] {dest} listo (copiado desde {source}, version {version}).")
+    mark_step_completed("get_dvc", {"dvc_source_host": source, "dvc_version": version})
+
 
 def run_final_abmx_config():
     if is_step_completed("run_final_abmx_config"):
@@ -4928,6 +5156,7 @@ def main():
     network_plan()
     force_test_network_selection()
     reinstall_goss()
+    get_dvc()
     run_final_abmx_config()
     create_networkmanager_symlink()
     download_python_tools()
