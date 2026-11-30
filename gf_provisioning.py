@@ -14,6 +14,8 @@ import getpass
 import threading
 import collections
 import shlex
+import socket
+import tempfile
 
 # ==============================================================================
 # CONFIGURACIÓN DE LOGGING Y TIEMPO TRASCURRIDO
@@ -133,10 +135,16 @@ SUDO_PASSWORD = None
 MIRROR_PASSWORD = None
 VAULT_PASSWORD = r"/!X6i8n0+cxK$v3m4tQ-"
 DEFAULT_NOMACHINE_URL = "https://download.nomachine.com/download/9.8/Linux/nomachine_9.8.2_1_amd64.deb"
-GPG_KEY_IMPORT_CMD = (
-    "wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | "
-    "sudo gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/google-chrome.gpg"
-)
+GOOGLE_SIGNING_KEY_URL = "https://dl.google.com/linux/linux_signing_key.pub"
+GOOGLE_CHROME_TRUSTED_GPG = "/etc/apt/trusted.gpg.d/google-chrome.gpg"
+
+# Red de produccion (PASO 2). La conexion 'SFC' se crea UNA sola vez y en
+# corridas siguientes solo se corrige/reactiva (antes cada corrida hacia
+# 'nmcli con add' y se acumulaban perfiles 'SFC' duplicados en eno1).
+SFC_CONN_NAME = "SFC"
+SFC_IFACE = "eno1"
+SFC_GATEWAY = "172.24.125.1"
+SFC_DNS = "8.8.8.8"
 
 def print_ascii_fail(message="Se detecto un error durante la ejecucion."):
     """Banner compacto de FALLO (rojo). 'message' describe que fallo
@@ -644,6 +652,171 @@ def _retry_download(fn, description, max_retries=3, base_delay=10):
                 time.sleep(delay)
     raise RuntimeError(f"'{description}' fallo tras {max_retries} intentos. Ultimo error: {last_exc}")
 
+def _download_google_signing_key():
+    """Descarga la llave publica de Google a un archivo temporal y valida que
+    de verdad sea una llave PGP. Devuelve la ruta del temporal.
+
+    Antes se hacia 'wget -q ... | gpg --dearmor': si wget no bajaba nada (red
+    caida o a medio levantar) el error de wget se perdia y solo se veia
+    'gpg: no valid OpenPGP data found'. Ahora se fuerza IPv4 (el equipo no
+    tiene ruta IPv6 y dl.google.com resuelve primero a IPv6), con timeout, y
+    si falla se muestra el error real de wget."""
+    fd, tmp = tempfile.mkstemp(prefix="google_signing_key_", suffix=".pub")
+    os.close(fd)
+    res = subprocess.run(
+        ["wget", "--inet4-only", "--timeout=30", "--tries=2", "-nv",
+         "-O", tmp, GOOGLE_SIGNING_KEY_URL],
+        capture_output=True, text=True,
+    )
+    with open(tmp, "r", errors="replace") as f:
+        content = f.read()
+    if res.returncode != 0 or "BEGIN PGP PUBLIC KEY BLOCK" not in content:
+        os.unlink(tmp)
+        detail = (res.stderr or "").strip()[-500:] or "wget no devolvio contenido"
+        raise RuntimeError(
+            f"No se pudo descargar una llave PGP valida de {GOOGLE_SIGNING_KEY_URL} "
+            f"(wget rc={res.returncode}, {len(content)} bytes): {detail}")
+    return tmp
+
+
+def install_google_signing_key(dest, dearmor=True, fatal=True,
+                               description="descarga de llave GPG de Google"):
+    """Instala la llave de Google en 'dest' (binaria con --dearmor, o el
+    .asc tal cual). Con fatal=False, si no se puede, solo avisa y devuelve
+    False en vez de detener el script."""
+    def _do():
+        tmp = _download_google_signing_key()
+        try:
+            if dearmor:
+                run_command(f"sudo gpg --dearmor --yes -o {shlex.quote(dest)} {shlex.quote(tmp)}")
+            else:
+                run_command(f"sudo install -m 0644 {shlex.quote(tmp)} {shlex.quote(dest)}")
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    try:
+        _retry_download(_do, description)
+    except RuntimeError as e:
+        if fatal:
+            raise
+        print(f"[!] Advertencia: {e}")
+        print("[!] Se continua sin la llave de Google; apt solo ignorara el repo de Chrome "
+              "por ahora (la llave se vuelve a instalar en el paso de Chrome).")
+        return False
+    print(f"[✓] Llave de Google instalada en {dest}.")
+    return True
+
+
+def _nmcli_connections():
+    """[(name, uuid, device), ...] de 'nmcli connection show'."""
+    res = subprocess.run(["nmcli", "-t", "-f", "NAME,UUID,DEVICE", "connection", "show"],
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"No se pudo consultar NetworkManager: {res.stderr.strip()}")
+    rows = []
+    for line in res.stdout.splitlines():
+        parts = [p.replace("\\:", ":") for p in re.split(r"(?<!\\):", line)]
+        if len(parts) >= 3:
+            rows.append((parts[0], parts[1], parts[2]))
+    return rows
+
+
+def _nmcli_device_field(field, iface=SFC_IFACE):
+    res = subprocess.run(["nmcli", "-g", field, "device", "show", iface],
+                         capture_output=True, text=True)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def _configure_sfc_connection(ip_address):
+    """Deja UNA sola conexion 'SFC' en eno1 con la IP estatica del rack y la
+    activa solo si hace falta. Es idempotente: se puede correr N veces.
+
+    - Si hay varias 'SFC' (de corridas anteriores), conserva la que esta
+      activa en eno1 (o la primera) y borra las demas.
+    - Si ya existe, la corrige con 'nmcli con modify' (no crea otra).
+    - Si eno1 ya tiene 'SFC' activa con la IP correcta, no la reactiva (cada
+      reactivacion tira la red unos segundos)."""
+    print(f"[*] Configurando la conexion '{SFC_CONN_NAME}' en {SFC_IFACE} ({ip_address}/24)...")
+    sfc = [(u, d) for n, u, d in _nmcli_connections() if n == SFC_CONN_NAME]
+    sfc.sort(key=lambda row: row[1] != SFC_IFACE)  # la activa en eno1 primero
+
+    settings = (f"ipv4.method manual ipv4.addresses {ip_address}/24 "
+                f"ipv4.gateway {SFC_GATEWAY} ipv4.dns {SFC_DNS} connection.autoconnect yes")
+
+    if not sfc:
+        run_interactive(f'sudo nmcli con add type ethernet con-name "{SFC_CONN_NAME}" '
+                        f'ifname {SFC_IFACE} {settings}')
+        sfc = [(u, d) for n, u, d in _nmcli_connections() if n == SFC_CONN_NAME]
+        if not sfc:
+            raise RuntimeError(f"Se creo la conexion '{SFC_CONN_NAME}' pero no aparece en nmcli.")
+    else:
+        keep_uuid = sfc[0][0]
+        for dup_uuid, _ in sfc[1:]:
+            print(f"    [-] Borrando conexion '{SFC_CONN_NAME}' duplicada ({dup_uuid})...")
+            run_interactive(f"sudo nmcli con delete uuid {dup_uuid}")
+        print(f"    [=] '{SFC_CONN_NAME}' ya existe ({keep_uuid}); actualizando su configuracion...")
+        run_interactive(f"sudo nmcli con modify uuid {keep_uuid} "
+                        f"connection.interface-name {SFC_IFACE} {settings}")
+        sfc = sfc[:1]
+
+    sfc_uuid = sfc[0][0]
+    active_conn = _nmcli_device_field("GENERAL.CONNECTION")
+    current_ips = _nmcli_device_field("IP4.ADDRESS").replace(" | ", "\n").split()
+    if active_conn == SFC_CONN_NAME and f"{ip_address}/24" in current_ips:
+        print(f"[=] {SFC_IFACE} ya esta activa con '{SFC_CONN_NAME}' y {ip_address}/24. No se reactiva.")
+    else:
+        print(f"[*] Activando '{SFC_CONN_NAME}' en {SFC_IFACE} "
+              f"(conexion actual: '{active_conn or 'ninguna'}')...")
+        run_interactive(f"sudo nmcli -w 60 con up uuid {sfc_uuid} ifname {SFC_IFACE}")
+    print(f"[✓] Conexion '{SFC_CONN_NAME}' lista en {SFC_IFACE} ({sfc_uuid}).")
+
+
+def _can_connect_ipv4(host, port, timeout=5):
+    try:
+        addrs = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False, "DNS no resuelve"
+    last = "sin direcciones IPv4"
+    for family, socktype, proto, _, sockaddr in addrs:
+        try:
+            with socket.socket(family, socktype, proto) as s:
+                s.settimeout(timeout)
+                s.connect(sockaddr)
+            return True, sockaddr[0]
+        except OSError as e:
+            last = str(e)
+    return False, last
+
+
+def _wait_for_network(timeout=120, interval=5,
+                      targets=(("us.archive.ubuntu.com", 80), ("dl.google.com", 443))):
+    """Espera a que haya salida a internet (DNS + TCP por IPv4) antes de
+    descargar nada. Despues de tocar la red, NetworkManager tarda unos
+    segundos en dejarla lista; descargar en ese hueco era lo que hacia
+    fallar la llave GPG y dejaba apt en 'Ign:'."""
+    print(f"[*] Verificando salida a internet ({', '.join(h for h, _ in targets)})...")
+    deadline = time.time() + timeout
+    while True:
+        results = [(h, *_can_connect_ipv4(h, p)) for h, p in targets]
+        if all(ok for _, ok, _ in results):
+            print("[✓] Red lista: " + ", ".join(f"{h} -> {info}" for h, _, info in results))
+            return True
+        pending = ", ".join(f"{h} ({info})" for h, ok, info in results if not ok)
+        if time.time() >= deadline:
+            print_ascii_fail(f"Sin salida a internet por {SFC_IFACE} tras {timeout}s.")
+            for cmd in ("nmcli -f NAME,UUID,DEVICE,ACTIVE connection show",
+                        f"ip -4 addr show {SFC_IFACE}", "ip -4 route", "resolvectl dns"):
+                print(f"[diag] $ {cmd}")
+                _run_live(cmd, tail_lines=1)
+            raise RuntimeError(
+                f"No hay salida a internet (sin respuesta de: {pending}). Revisa el cable de "
+                f"{SFC_IFACE}, que la IP del rack no este repetida en otro equipo y que no "
+                f"queden conexiones '{SFC_CONN_NAME}' duplicadas (nmcli con show).")
+        print(f"    [...] Esperando red: {pending}. Reintento en {interval}s...")
+        time.sleep(interval)
+
+
 def set_ID():
     if is_step_completed("set_ID"):
         print("[=] Paso 'set_ID' ya fue ejecutado previamente. Omitiendo...")
@@ -688,14 +861,14 @@ def set_network():
     if not ip_address:
         raise RuntimeError("No se encontro la IP en la configuracion. Asegurate de correr 'set_ID' primero.")
 
-    nmcli_cmd = (
-        f'sudo nmcli con add con-name "SFC" ifname eno1 type ethernet '
-        f'ipv4.method manual ipv4.addresses {ip_address}/24 gw4 172.24.125.1 ipv4.dns 8.8.8.8'
-    )
-    run_interactive(nmcli_cmd)
+    _configure_sfc_connection(ip_address)
+    _wait_for_network()
 
+    # La llave de Google solo sirve para el repo de Chrome (que se reinstala
+    # en fix_chrome, donde si es obligatoria). Si aqui falla, no se detiene
+    # la instalacion de los paquetes base.
     print("[*] Verificando e importando llaves GPG faltantes para apt...")
-    _retry_download(lambda: run_interactive(GPG_KEY_IMPORT_CMD), "descarga de llave GPG de Google")
+    install_google_signing_key(GOOGLE_CHROME_TRUSTED_GPG, dearmor=True, fatal=False)
 
     apt_install([
         "openssh-server", "net-tools", "git", "sssd", "sssd-tools",
@@ -955,12 +1128,73 @@ APT_SOURCES_BACKUP = "/etc/apt/sources.list.bak-provisioning"
 # apt-get sin preguntas: -q (salida limpia para el log), -y, dpkg conserva
 # los archivos de configuracion existentes sin preguntar (si no, un
 # dist-upgrade se puede quedar esperando una respuesta que nadie ve) y espera
-# hasta 5 min si otro apt/unattended-upgrades tiene el lock, en vez de fallar.
+# hasta 5 min si otro apt/unattended-upgrades tiene el lock, en vez de fallar
+# (antes de llamar a apt, _wait_for_apt_lock ya espero con mensajes claros).
+# ForceIPv4: el equipo no tiene ruta IPv6 y apt perdia tiempo (y a veces
+# fallaba) intentando primero las direcciones IPv6 de dl.google.com.
 APT_GET = (
     "sudo DEBIAN_FRONTEND=noninteractive apt-get -q -y "
     "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "
-    "-o DPkg::Lock::Timeout=300"
+    "-o DPkg::Lock::Timeout=300 -o Acquire::ForceIPv4=true"
 )
+
+APT_LOCK_FILES = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock",
+                  "/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock")
+APT_BACKGROUND_UNITS = ("apt-daily.timer", "apt-daily-upgrade.timer",
+                        "apt-daily.service", "apt-daily-upgrade.service")
+
+
+def _apt_lock_holders():
+    """[(pid, nombre)] de los procesos que tienen algun lock de apt/dpkg."""
+    res = subprocess.run(["sudo", "-n", "fuser", *APT_LOCK_FILES],
+                         capture_output=True, text=True)
+    holders = []
+    for pid in sorted(set(re.findall(r"\d+", res.stdout))):
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        holders.append((pid, name))
+    return holders
+
+
+def _wait_for_apt_lock(max_wait=1800, report_every=30):
+    """Si otro proceso (casi siempre unattended-upgrades, que arranca solo
+    despues de prender el equipo) tiene el lock de apt, espera con un mensaje
+    claro en vez de dejar a apt imprimiendo 'Waiting for cache lock' sin fin."""
+    if not shutil.which("fuser"):
+        return
+    start = time.time()
+    last_report = None
+    while True:
+        holders = _apt_lock_holders()
+        if not holders:
+            if last_report is not None:
+                print(f"[✓] El lock de apt quedo libre (se espero {int(time.time() - start)}s).")
+            return
+        waited = int(time.time() - start)
+        if waited >= max_wait:
+            print(f"[!] El lock de apt sigue ocupado tras {waited}s; apt lo seguira esperando.")
+            return
+        if last_report is None or time.time() - last_report >= report_every:
+            who = ", ".join(f"{name} (PID {pid})" for pid, name in holders)
+            print(f"[*] Esperando a que {who} termine y libere el lock de apt/dpkg "
+                  f"(llevamos {waited}s). Es normal despues de prender el equipo. "
+                  f"NO presiones Ctrl+C: el script sigue solo en cuanto se libere.")
+            last_report = time.time()
+        time.sleep(5)
+
+
+def pause_apt_background_jobs():
+    """Detiene (solo hasta el siguiente reinicio, no se deshabilita nada) los
+    timers de apt-daily / unattended-upgrades para que no tomen el lock de
+    apt a mitad del provisioning. Si unattended-upgrades ya estaba corriendo,
+    se le pide que pare de forma segura (termina el paquete actual y sale)."""
+    print("[*] Pausando apt-daily / unattended-upgrades mientras corre el provisioning "
+          "(vuelven solos al reiniciar)...")
+    run_command(f"sudo systemctl stop --no-block {' '.join(APT_BACKGROUND_UNITS)}", check=False)
+    _wait_for_apt_lock()
 
 # URL de un repo de Ubuntu dentro de sources.list (con o sin '/' final y con
 # hasta un segmento extra como /pub/ubuntu/). Excluye PPAs de Launchpad.
@@ -1097,6 +1331,7 @@ def _run_apt_cmd(cmd):
     """Corre un comando de apt con salida en vivo. Si dpkg quedo a medias
     (por ejemplo por un Ctrl+C durante una instalacion anterior), lo repara
     con 'dpkg --configure -a' y vuelve a correr el comando una vez."""
+    _wait_for_apt_lock()
     rc, tail = _run_live(cmd)
     if rc != 0 and "dpkg was interrupted" in tail:
         print("[!] dpkg quedo interrumpido en una corrida anterior. "
@@ -1128,6 +1363,7 @@ def _run_apt_attempts(apt_command, description, label, max_retries, base_delay, 
     AptNonNetworkError si el fallo no es de red (otro mirror no lo arregla)."""
     for attempt in range(1, max_retries + 1):
         _activate_sudo()
+        _wait_for_apt_lock()
         print(f"[*] apt-get update ({label}, intento {attempt}/{max_retries})...")
         rc, out = _run_live(f"{APT_GET} update", tail_lines=None)
         result = _apt_update_result(rc, out, ubuntu_hosts)
@@ -1399,7 +1635,9 @@ def run_ansible_playbook():
         raise RuntimeError("No se encontro el hostname en la configuracion. Asegurate de correr 'set_ID' primero.")
 
     print("[*] Pre-flight antes de Ansible: apt-get dist-upgrade (con los sources default; "
-          "mirrors alternos solo si fallan). Puede tardar varios minutos...")
+          "mirrors alternos solo si fallan). Puede tardar 20-30 min; la parte de "
+          "'Installing the firefox snap' se ve congelada varios minutos y es normal. "
+          "NO presiones Ctrl+C mientras se instalan paquetes.")
     ensure_apt_mirror_ready()
 
     pip_upgrade_cmd = 'sudo python3.10 -m pip install --upgrade pip'
@@ -4641,7 +4879,7 @@ def fix_chrome():
     run_command("sudo rm -rf ~/.cache/google-chrome", check=False)
 
     print("[*] Descargando e instalando nuevamente la llave GPG oficial de Google...")
-    _retry_download(lambda: run_interactive(GPG_KEY_IMPORT_CMD), "descarga de llave GPG de Google")
+    install_google_signing_key(GOOGLE_CHROME_TRUSTED_GPG, dearmor=True, fatal=True)
 
     print("[*] Configurando el repositorio oficial de Google Chrome...")
     repo_cmd = 'echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list'
@@ -4710,15 +4948,14 @@ def _pick_installable_version(pkg, versions):
 
 def _ensure_crd_repo():
     """Llave de Google + repo de Chrome Remote Desktop (si aun no estan)."""
-    if not os.path.exists(GOOGLE_KEYRING):
+    # Un archivo vacio (de una descarga fallida con la version anterior del
+    # script) cuenta como "no existe".
+    if not os.path.exists(GOOGLE_KEYRING) or os.path.getsize(GOOGLE_KEYRING) == 0:
         print("[*] Descargando la llave de Google para el repo de Chrome Remote Desktop...")
         run_interactive("sudo install -d -m 0755 /etc/apt/keyrings")
-        _retry_download(
-            lambda: run_interactive(
-                "wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | "
-                f"sudo tee {GOOGLE_KEYRING} > /dev/null"
-            ),
-            "descarga de llave GPG de Google (Chrome Remote Desktop)",
+        install_google_signing_key(
+            GOOGLE_KEYRING, dearmor=False, fatal=True,
+            description="descarga de llave GPG de Google (Chrome Remote Desktop)",
         )
 
     already = subprocess.run(
@@ -5204,6 +5441,8 @@ def main():
         restore_default_apt_sources()
     except Exception as e:
         print(f"[!] Advertencia: no se pudo revisar/restaurar sources.list ({e}).")
+    # 4) Que unattended-upgrades no tome el lock de apt a mitad del provisioning.
+    pause_apt_background_jobs()
 
     set_ID()
     set_network()
