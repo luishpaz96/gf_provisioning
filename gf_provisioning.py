@@ -2159,6 +2159,22 @@ def get_dvc():
     mark_step_completed("get_dvc", {"dvc_source_host": source, "dvc_version": version})
 
 
+def ensure_python3_git():
+    """Instala python3-git (GitPython) para el /usr/bin/python3 del sistema,
+    que es el que usa repo_updater.py durante el playbook final."""
+    check_cmd = "/usr/bin/python3 -c 'import git'"
+    if subprocess.run(check_cmd, shell=True, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode == 0:
+        print("[=] GitPython (python3-git) ya esta instalado.")
+        return
+    print("[*] Instalando python3-git (GitPython) requerido por repo_updater.py...")
+    apt_install("python3-git")
+    if subprocess.run(check_cmd, shell=True, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode != 0:
+        raise RuntimeError("python3-git se instalo pero '/usr/bin/python3 -c \"import git\"' sigue fallando.")
+    print("[✓] GitPython disponible para /usr/bin/python3.")
+
+
 def run_final_abmx_config():
     if is_step_completed("run_final_abmx_config"):
         print("[=] Paso 'run_final_abmx_config' ya fue ejecutado previamente. Omitiendo...")
@@ -2176,6 +2192,12 @@ def run_final_abmx_config():
     print("[*] Corrigiendo ownership de /home/testusr/.local...")
     fix_local_dir_cmd = f"sudo chown -R {sudo_user}:{sudo_user} /home/{sudo_user}/.local"
     run_interactive(fix_local_dir_cmd)
+
+    # El playbook (run-repo-updater-infra-only.yaml, tarea 'Update CM infra
+    # repos') corre /usr/bin/python3 repo_updater.py en esta maquina, y ese
+    # script hace 'import git'. Sin GitPython falla con ModuleNotFoundError
+    # y el playbook termina con exit code 2.
+    ensure_python3_git()
 
     mirror_ip = "172.24.125.2"
 
