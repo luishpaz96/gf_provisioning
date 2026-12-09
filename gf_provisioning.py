@@ -1327,10 +1327,40 @@ def _run_live(cmd, tail_lines=40):
     return proc.wait(), "\n".join(lines)
 
 
+# 'sudo apt --fix-broken install' sin preguntas (mismas opciones que APT_GET).
+APT_FIX_BROKEN = (
+    "sudo DEBIAN_FRONTEND=noninteractive apt --fix-broken install -q -y "
+    "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "
+    "-o DPkg::Lock::Timeout=300 -o Acquire::ForceIPv4=true"
+)
+
+# Salida de apt cuando hay paquetes rotos / dependencias sin cumplir.
+_APT_BROKEN_RE = re.compile(
+    r"--fix-broken install|Unmet dependencies|have unmet dependencies|"
+    r"you have held broken packages", re.I)
+
+
+def _apt_fix_broken():
+    """Corre 'sudo apt --fix-broken install' sin preguntas. Devuelve rc."""
+    print("[!] apt reporta dependencias sin cumplir / paquetes rotos. "
+          "Reparando con 'sudo apt --fix-broken install'...")
+    _activate_sudo()
+    _wait_for_apt_lock()
+    rc, _ = _run_live(APT_FIX_BROKEN)
+    if rc == 0:
+        print("[✓] 'apt --fix-broken install' completado.")
+    else:
+        print(f"[!] 'apt --fix-broken install' fallo (rc={rc}). Se reintenta el comando igual.")
+    return rc
+
+
 def _run_apt_cmd(cmd):
     """Corre un comando de apt con salida en vivo. Si dpkg quedo a medias
     (por ejemplo por un Ctrl+C durante una instalacion anterior), lo repara
-    con 'dpkg --configure -a' y vuelve a correr el comando una vez."""
+    con 'dpkg --configure -a' y vuelve a correr el comando una vez. Si apt
+    reporta dependencias sin cumplir (p.ej. update-manager-core pide un
+    ubuntu-advantage-tools mas nuevo), corre 'sudo apt --fix-broken install'
+    y vuelve a correr el comando una vez."""
     _wait_for_apt_lock()
     rc, tail = _run_live(cmd)
     if rc != 0 and "dpkg was interrupted" in tail:
@@ -1339,6 +1369,10 @@ def _run_apt_cmd(cmd):
         _activate_sudo()
         _run_live("sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a "
                   "--force-confdef --force-confold")
+        rc, tail = _run_live(cmd)
+    if rc != 0 and _APT_BROKEN_RE.search(tail):
+        _apt_fix_broken()
+        _wait_for_apt_lock()
         rc, tail = _run_live(cmd)
     return rc, tail
 
@@ -1530,14 +1564,70 @@ def ensure_apt_mirror_ready(max_retries_per_mirror=2, base_delay=10, connect_tim
     _apt_with_mirror_fallback). Cuando Ansible llega a su dist-upgrade ya no
     queda nada (o casi nada) por descargar.
     """
-    _apt_with_mirror_fallback(
-        f"{APT_GET} dist-upgrade",
-        "apt-get dist-upgrade",
-        max_retries_per_mirror=max_retries_per_mirror,
-        base_delay=base_delay,
-        connect_timeout=connect_timeout,
-    )
+    prepare_snapd_for_upgrade()
+
+    def _dist_upgrade():
+        _apt_with_mirror_fallback(
+            f"{APT_GET} dist-upgrade",
+            "apt-get dist-upgrade",
+            max_retries_per_mirror=max_retries_per_mirror,
+            base_delay=base_delay,
+            connect_timeout=connect_timeout,
+        )
+
+    try:
+        _dist_upgrade()
+    except AptNonNetworkError as e:
+        if not _SNAP_HOOK_FAIL_RE.search(str(e)):
+            raise
+        # Plan B: aun con snapd actualizado, el snap de Firefox no se pudo
+        # instalar. Se congela el paquete de transicion 'firefox' (el .deb que
+        # solo instala el snap) para que ni este dist-upgrade ni el de Ansible
+        # lo intenten, y se sigue con el resto de los paquetes.
+        print_ascii_fail("El snap de Firefox fallo al instalarse durante el dist-upgrade.")
+        print("[*] Congelando 'firefox' (apt-mark hold) y reintentando el dist-upgrade sin el...")
+        run_command("sudo apt-mark hold firefox", check=False)
+        _activate_sudo()
+        _run_live("sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a "
+                  "--force-confdef --force-confold")
+        _dist_upgrade()
+        print("[!] dist-upgrade completado SIN Firefox (queda en hold). Para instalarlo "
+              "despues: 'sudo apt-mark unhold firefox && sudo apt-get install firefox'.")
     return True
+
+
+# Errores de hooks de snap durante el preinst del .deb de transicion de
+# Firefox (Ubuntu 22.04 instala Firefox como snap).
+_SNAP_HOOK_FAIL_RE = re.compile(
+    r'run hook "\w+"|snap "firefox"|firefox_.*\.deb', re.I)
+
+
+def prepare_snapd_for_upgrade():
+    """Actualiza snapd y apparmor ANTES del dist-upgrade.
+
+    En el dist-upgrade, el .deb de 'firefox' (que solo instala el snap) se
+    desempaca antes que snapd y apparmor. Con el snapd viejo de la imagen, el
+    snap nuevo de Firefox (y mesa-2604) no se entiende ('unknown interface',
+    'no slot named gpu-2604') y sus hooks fallan con 'mkdir: Permission
+    denied', lo que tumba todo el dist-upgrade. Con snapd al dia, no pasa."""
+    print("[*] Actualizando snapd y apparmor antes del dist-upgrade "
+          "(lo necesita el snap de Firefox)...")
+    try:
+        apt_install("--only-upgrade snapd apparmor")
+    except Exception as e:
+        print(f"[!] Advertencia: no se pudo actualizar snapd/apparmor ({e}). Se sigue igual.")
+        return
+    run_command("sudo systemctl reload apparmor", check=False)
+    run_command("sudo systemctl restart snapd.service", check=False)
+    # El snap 'snapd' (si existe) trae una version aun mas nueva y tiene
+    # prioridad sobre la del .deb.
+    installed = subprocess.run(["snap", "list", "snapd"], capture_output=True, text=True)
+    if installed.returncode == 0:
+        run_command("sudo snap refresh snapd", check=False)
+    version = subprocess.run(["snap", "version"], capture_output=True, text=True).stdout
+    for line in version.splitlines():
+        if line.startswith(("snap ", "snapd ")):
+            print(f"    {line}")
 
 
 DHCP_SOURCE_HOST = "172.24.125.136"
