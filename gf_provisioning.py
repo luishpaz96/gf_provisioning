@@ -2932,7 +2932,7 @@ def _lego_zpe_source_hosts():
         if len(hosts) == LEGO_ZPE_MAX_HOSTS:
             break
     return hosts
-LEGO_ZPE_REL_PATH = "lego-infra/lego_setup/lego_zpe_console_server"
+LEGO_ZPE_REL_PATH = "lego-infra/lego_setup/lego_avocent_zpe_console_server"
 
 
 def download_lego_zpe_console_server():
@@ -3137,18 +3137,18 @@ def zpe_config():
 
 def lego_config_zpe_allports():
     """Despues de zpe_config(): configura todos los puertos del ZPE corriendo
-    lego_config_zpe_allports.sh por SSH contra admin@10.0.0.253, desde
+    lego_config_avocent_zpe_allports.sh por SSH contra admin@10.0.0.253, desde
     ~/lego-infra/lego_setup/lego_zpe_console_server."""
     if is_step_completed("lego_config_zpe_allports"):
         print("[=] Paso 'lego_config_zpe_allports' ya fue ejecutado previamente. Omitiendo...")
         return
 
-    print("--- PASO: Configuracion de todos los puertos del ZPE (lego_config_zpe_allports.sh) ---")
+    print("--- PASO: Configuracion de todos los puertos del ZPE (lego_config_avocent_zpe_allports.sh) ---")
     sudo_user = os.environ.get('SUDO_USER', 'testusr')
     zpe_script_dir = f"/home/{sudo_user}/{LEGO_ZPE_REL_PATH}"
     ssh_cmd = (
         f"cd {zpe_script_dir} && "
-        "ssh -t -t -v -o ConnectTimeout=10 admin@10.0.0.253 < lego_config_zpe_allports.sh"
+        "ssh -t -t -v -o ConnectTimeout=10 admin@10.0.0.253 < lego_config_avocent_zpe_allports.sh"
     )
     print(f"[CMD Interactive] {ssh_cmd}")
     ssh_child = _spawn_bash(ssh_cmd, encoding="utf-8", timeout=600)
