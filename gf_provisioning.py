@@ -772,6 +772,101 @@ def _configure_sfc_connection(ip_address):
     print(f"[✓] Conexion '{SFC_CONN_NAME}' lista en {SFC_IFACE} ({sfc_uuid}).")
 
 
+def _run_sudo_capture(cmd, timeout=60):
+    """Corre 'cmd' (puede llevar sudo) contestando el prompt de sudo y
+    regresa (exit_code, salida). No lanza excepcion si el exit code != 0."""
+    print(f"[CMD] {cmd}")
+    child = _spawn_bash(cmd, encoding="utf-8", timeout=timeout)
+    output = []
+    while True:
+        idx = child.expect([r"\[sudo\] password for .*:?", r"[pP]assword:",
+                            pexpect.EOF, pexpect.TIMEOUT], timeout=timeout)
+        output.append(child.before or "")
+        if idx in (0, 1):
+            child.sendline(SUDO_PASSWORD)
+        elif idx == 2:
+            break
+        else:
+            child.close(force=True)
+            raise RuntimeError(f"Timeout ejecutando: {cmd}")
+    child.close()
+    text = "".join(output)
+    if text.strip():
+        print(text.rstrip())
+    return child.exitstatus, text
+
+
+def _restart_network_services(ip_address, timeout=90, interval=3):
+    """Reinicia NetworkManager para refrescar la red despues de setear la IP
+    del rack y espera a que eno1 vuelva a quedar con 'SFC' y la IP."""
+    print("[*] Reiniciando servicios de red (NetworkManager) para refrescar la red...")
+    run_interactive("sudo systemctl restart NetworkManager")
+    reactivated = False
+    deadline = time.time() + timeout
+    while True:
+        active_conn = _nmcli_device_field("GENERAL.CONNECTION")
+        current_ips = _nmcli_device_field("IP4.ADDRESS").replace(" | ", "\n").split()
+        if active_conn == SFC_CONN_NAME and f"{ip_address}/24" in current_ips:
+            print(f"[✓] Red refrescada: {SFC_IFACE} activa con '{SFC_CONN_NAME}' ({ip_address}/24).")
+            return
+        if time.time() >= deadline:
+            if reactivated:
+                print_ascii_fail(f"{SFC_IFACE} no recupero la IP {ip_address} tras reiniciar la red.")
+                raise RuntimeError(
+                    f"Despues de reiniciar NetworkManager, {SFC_IFACE} no quedo con "
+                    f"'{SFC_CONN_NAME}' y {ip_address}/24 (actual: '{active_conn or 'ninguna'}', "
+                    f"IPs: {current_ips or 'ninguna'}).")
+            print(f"    [!] {SFC_IFACE} no levanto sola; reactivando '{SFC_CONN_NAME}'...")
+            run_interactive(f'sudo nmcli -w 60 con up id "{SFC_CONN_NAME}" ifname {SFC_IFACE}')
+            reactivated = True
+            deadline = time.time() + 30
+            continue
+        print(f"    [...] Esperando a que {SFC_IFACE} vuelva con {ip_address}. "
+              f"Reintento en {interval}s...")
+        time.sleep(interval)
+
+
+def _arping_is_iputils():
+    if not shutil.which("arping"):
+        return False
+    res = subprocess.run(["arping", "-V"], capture_output=True, text=True)
+    return "iputils" in (res.stdout + res.stderr).lower()
+
+
+def _check_duplicate_ip(ip_address, count=3):
+    """Deteccion de IP duplicada (ARP DAD) en eno1: manda ARP probes por la
+    IP del rack; si algun otro equipo de la red responde, la IP esta
+    repetida y el paso se marca como FALLO."""
+    print(f"--- Verificando que ningun otro equipo use {ip_address} en {SFC_IFACE} ---")
+    if not _arping_is_iputils():
+        print("[*] 'arping' (iputils) no esta instalado; instalando iputils-arping...")
+        try:
+            apt_install("iputils-arping")
+        except Exception as e:
+            print(f"[!] No se pudo instalar iputils-arping: {e}")
+        if not _arping_is_iputils():
+            print_ascii_fail("No se pudo validar IP duplicada: falta 'arping' (iputils-arping).")
+            raise RuntimeError(
+                "No esta disponible 'arping' de iputils para validar IP duplicada. "
+                "Instala el paquete iputils-arping y vuelve a correr el paso.")
+
+    rc, out = _run_sudo_capture(
+        f"sudo arping -D -I {SFC_IFACE} -c {count} -w {count + 2} {ip_address}",
+        timeout=count + 30)
+    if rc == 0:
+        _print_green_banner(f"SIN IP DUPLICADA: nadie mas usa {ip_address} en la red.")
+        return
+    if rc == 1:
+        macs = sorted(set(re.findall(r"\[([0-9A-Fa-f:]{17})\]", out)))
+        who = f" (MAC: {', '.join(macs)})" if macs else ""
+        print_ascii_fail(f"IP DUPLICADA: otro equipo en la red ya usa {ip_address}{who}.")
+        raise RuntimeError(
+            f"La IP {ip_address} ya la usa otro equipo en la red{who}. Revisa que no haya "
+            f"otro rack configurado con el mismo numero antes de continuar.")
+    print_ascii_fail(f"No se pudo validar IP duplicada en {SFC_IFACE} (arping rc={rc}).")
+    raise RuntimeError(f"arping fallo (rc={rc}) al validar IP duplicada de {ip_address}.")
+
+
 def _can_connect_ipv4(host, port, timeout=5):
     try:
         addrs = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
@@ -862,6 +957,8 @@ def set_network():
         raise RuntimeError("No se encontro la IP en la configuracion. Asegurate de correr 'set_ID' primero.")
 
     _configure_sfc_connection(ip_address)
+    _restart_network_services(ip_address)
+    _check_duplicate_ip(ip_address)
     _wait_for_network()
 
     # La llave de Google solo sirve para el repo de Chrome (que se reinstala
